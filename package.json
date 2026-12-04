@@ -1,0 +1,80 @@
+{
+  "name": "lluban-monitor",
+  "version": "0.1.0",
+  "description": "Lightweight GlitchTip/Sentry wrapper SDK for React, Vue, and Node.js with user breadcrumbs, white-screen detection, and slow/5xx request reporting.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js",
+      "require": "./dist/react.cjs"
+    },
+    "./vue": {
+      "types": "./dist/vue.d.ts",
+      "import": "./dist/vue.js",
+      "require": "./dist/vue.cjs"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js",
+      "require": "./dist/node.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/anymouschina/lluban-monitor.git"
+  },
+  "keywords": [
+    "glitchtip",
+    "sentry",
+    "monitor",
+    "observability",
+    "white-screen",
+    "breadcrumbs",
+    "react",
+    "vue",
+    "nodejs"
+  ],
+  "scripts": {
+    "build": "tsup src/index.ts src/react.ts src/vue.ts src/node.ts --format esm,cjs --dts --clean --external @sentry/react --external @sentry/vue --external @sentry/node --external react --external vue",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run build"
+  },
+  "peerDependencies": {
+    "@sentry/node": ">=8.0.0",
+    "@sentry/react": ">=8.0.0",
+    "@sentry/vue": ">=8.0.0",
+    "react": ">=17.0.0",
+    "vue": ">=3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@sentry/node": { "optional": true },
+    "@sentry/react": { "optional": true },
+    "@sentry/vue": { "optional": true },
+    "react": { "optional": true },
+    "vue": { "optional": true }
+  },
+  "devDependencies": {
+    "@sentry/node": "^10.48.0",
+    "@sentry/react": "^10.48.0",
+    "@sentry/vue": "^10.48.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^18.3.0",
+    "tsup": "^8.4.0",
+    "typescript": "^5.6.0",
+    "vue": "^3.5.0"
+  }
+}
