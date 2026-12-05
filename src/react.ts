@@ -1,5 +1,6 @@
 import * as Sentry from '@sentry/react'
 import {
+  captureAndUploadSnapshot,
   DEFAULT_DENY_URLS,
   DEFAULT_IGNORE_ERRORS,
   installBrowserEnhancements,
@@ -56,9 +57,15 @@ export function trackUserAction(action: string, data?: Record<string, unknown>):
 export function captureFrontendException(error: unknown, context?: Record<string, unknown>): void {
   if (!initialized) return
   const err = error instanceof Error ? error : new Error(String(error))
-  Sentry.withScope((scope) => {
-    if (context) scope.setContext('extra', context)
-    Sentry.captureException(err)
+  void captureAndUploadSnapshot().then((snapshot) => {
+    Sentry.withScope((scope) => {
+      if (snapshot) {
+        scope.setTag('snapshot.available', 'true')
+        scope.setContext('snapshot', snapshot)
+      }
+      if (context) scope.setContext('extra', context)
+      Sentry.captureException(err)
+    })
   })
 }
 

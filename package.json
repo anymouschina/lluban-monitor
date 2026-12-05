@@ -1,6 +1,6 @@
 {
   "name": "lluban-monitor",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Lightweight GlitchTip/Sentry wrapper SDK for React, Vue, and Node.js with user breadcrumbs, white-screen detection, and slow/5xx request reporting.",
   "license": "MIT",
   "type": "module",
@@ -61,11 +61,21 @@
     "vue": ">=3.0.0"
   },
   "peerDependenciesMeta": {
-    "@sentry/node": { "optional": true },
-    "@sentry/react": { "optional": true },
-    "@sentry/vue": { "optional": true },
-    "react": { "optional": true },
-    "vue": { "optional": true }
+    "@sentry/node": {
+      "optional": true
+    },
+    "@sentry/react": {
+      "optional": true
+    },
+    "@sentry/vue": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    },
+    "vue": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@sentry/node": "^10.48.0",
@@ -76,5 +86,8 @@
     "tsup": "^8.4.0",
     "typescript": "^5.6.0",
     "vue": "^3.5.0"
+  },
+  "dependencies": {
+    "modern-screenshot": "^4.7.0"
   }
 }

@@ -31,6 +31,12 @@ export interface BrowserMonitorOptions {
   monitorFetch?: boolean
   /** Monitor XMLHttpRequest requests (default: true) */
   monitorXhr?: boolean
+  /** Enable viewport snapshot capture on white-screen & severe frontend errors (default: true) */
+  enableSnapshot?: boolean
+  /** Snapshot upload endpoint (default: auto-derived from DSN host as https://<host>/_sso/snapshots) */
+  snapshotEndpoint?: string
+  /** Minimum interval in ms between snapshots per session (default: 60000) */
+  snapshotCooldownMs?: number
   /** Additional ignoreErrors patterns */
   ignoreErrors?: Array<string | RegExp>
 }
@@ -96,6 +102,86 @@ function makeTypedError(name: string, message: string): Error {
   return err
 }
 
+let lastSnapshotAt = 0
+let activeSnapshotConfig: {
+  enabled: boolean
+  endpoint: string
+  sentryKey: string
+  cooldownMs: number
+} | null = null
+
+export function configureSnapshotRuntime(options: BrowserMonitorOptions): void {
+  if (options.enableSnapshot === false) {
+    activeSnapshotConfig = { enabled: false, endpoint: '', sentryKey: '', cooldownMs: 60000 }
+    return
+  }
+  try {
+    const parsed = new URL(options.dsn.trim())
+    const sentryKey = parsed.username || ''
+    const endpoint = options.snapshotEndpoint?.trim() || `${parsed.origin}/_sso/snapshots`
+    activeSnapshotConfig = {
+      enabled: Boolean(sentryKey && endpoint),
+      endpoint,
+      sentryKey,
+      cooldownMs: options.snapshotCooldownMs ?? 60_000,
+    }
+  } catch {
+    activeSnapshotConfig = { enabled: false, endpoint: '', sentryKey: '', cooldownMs: 60000 }
+  }
+}
+
+export async function captureAndUploadSnapshot(rawFetch?: typeof window.fetch): Promise<{
+  preview_url: string
+  bytes: number
+  viewport: string
+} | null> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return null
+  if (!activeSnapshotConfig?.enabled) return null
+
+  const now = Date.now()
+  if (now - lastSnapshotAt < activeSnapshotConfig.cooldownMs) return null
+  lastSnapshotAt = now
+
+  try {
+    const { domToBlob } = await import('modern-screenshot')
+    const blob = await domToBlob(document.documentElement, {
+      scale: 0.5,
+      quality: 0.55,
+      type: 'image/jpeg',
+      width: window.innerWidth,
+      height: window.innerHeight,
+      timeout: 3500,
+      filter: (node) => {
+        if (node instanceof HTMLInputElement && node.type === 'password') return false
+        if (node instanceof HTMLElement && node.hasAttribute('data-monitor-mask')) return false
+        return true
+      },
+    })
+    if (!blob || blob.size === 0 || blob.size > 440 * 1024) return null
+
+    const fetchFn = rawFetch || window.fetch.bind(window)
+    const resp = await fetchFn(activeSnapshotConfig.endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': blob.type || 'image/jpeg',
+        'X-Sentry-Key': activeSnapshotConfig.sentryKey,
+      },
+      body: blob,
+      keepalive: true,
+    })
+    if (!resp.ok) return null
+    const data = (await resp.json()) as { url?: string; bytes?: number }
+    if (!data?.url) return null
+    return {
+      preview_url: data.url,
+      bytes: data.bytes ?? blob.size,
+      viewport: `${window.innerWidth}x${window.innerHeight}`,
+    }
+  } catch {
+    return null
+  }
+}
+
 export function isLocalhostBrowser(): boolean {
   if (typeof window === 'undefined') return true
   const host = window.location.hostname
@@ -126,6 +212,8 @@ export function installBrowserEnhancements(
   options: BrowserMonitorOptions,
 ): void {
   if (typeof window === 'undefined') return
+  configureSnapshotRuntime(options)
+  const nativeFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : undefined
 
   const rootId = options.rootSelectorId || 'root'
   const whiteScreenDelayMs = options.whiteScreenDelayMs ?? 4500
@@ -153,26 +241,35 @@ export function installBrowserEnhancements(
       const rect = root?.getBoundingClientRect()
       const childCount = root?.childElementCount ?? 0
       const textLen = (root?.innerText || '').trim().length
-      const hasVisual = Boolean(root?.querySelector('canvas, svg, img, video'))
+      const hasVisual =
+        Boolean(root?.querySelector('canvas, svg, img, video')) ||
+        Array.from(root?.querySelectorAll('iframe') || []).some((el) => el.getBoundingClientRect().height >= 40)
       const isEmpty = !root || childCount === 0 || ((rect?.height ?? 0) < 40 && textLen === 0 && !hasVisual)
       if (!isEmpty) return
 
       reportedRoutes.add(route)
-      client.withScope((scope) => {
-        scope.setLevel('error')
-        scope.setTag('monitor.type', 'white_screen')
-        scope.setTag('route', route)
-        scope.setFingerprint?.(['white_screen', route])
-        scope.setContext('white_screen', {
-          route,
-          href: window.location.href,
-          rootId,
-          childCount,
-          rootHeight: rect?.height ?? 0,
-          textLen,
-          readyState: document.readyState,
+      void captureAndUploadSnapshot(nativeFetch).then((snapshot) => {
+        client.withScope((scope) => {
+          scope.setLevel('error')
+          scope.setTag('monitor.type', 'white_screen')
+          scope.setTag('route', route)
+          if (snapshot) {
+            scope.setTag('snapshot.available', 'true')
+            scope.setContext('snapshot', snapshot)
+          }
+          scope.setFingerprint?.(['white_screen', route])
+          scope.setContext('white_screen', {
+            route,
+            href: window.location.href,
+            rootId,
+            childCount,
+            rootHeight: rect?.height ?? 0,
+            textLen,
+            readyState: document.readyState,
+            snapshotUrl: snapshot?.preview_url || null,
+          })
+          client.captureException(makeTypedError('WhiteScreenDetected', route))
         })
-        client.captureException(makeTypedError('WhiteScreenDetected', route))
       })
     }, whiteScreenDelayMs)
   }
