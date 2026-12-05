@@ -1,6 +1,6 @@
 {
   "name": "lluban-monitor",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Lightweight GlitchTip/Sentry wrapper SDK for React, Vue, and Node.js with user breadcrumbs, white-screen detection, and slow/5xx request reporting.",
   "license": "MIT",
   "type": "module",

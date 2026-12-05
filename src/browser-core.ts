@@ -58,8 +58,10 @@ export interface SentryLikeBrowserClient {
     setLevel: (level: 'fatal' | 'error' | 'warning' | 'log' | 'info' | 'debug') => void
     setTag: (key: string, value: string) => void
     setContext: (name: string, context: Record<string, unknown>) => void
+    setFingerprint?: (fingerprint: string[]) => void
   }) => void) => void
   captureMessage: (message: string, level?: 'fatal' | 'error' | 'warning' | 'log' | 'info' | 'debug') => void
+  captureException: (exception: unknown) => void
 }
 
 export const DEFAULT_IGNORE_ERRORS: Array<string | RegExp> = [
@@ -80,7 +82,19 @@ export const DEFAULT_DENY_URLS: RegExp[] = [
   /^moz-extension:\/\//i,
 ]
 
-const DEFAULT_STREAMING_PATTERN = /\/(chat|stream|sse|events|ws|realtime|upload|compose)(\/|$|\?)/i
+const DEFAULT_STREAMING_PATTERN = /\/(chat|stream|sse|events|ws|realtime|upload|compose|new_api_model\/image|generate)(\/|$|\?)/i
+
+function normalizePathForGrouping(path: string): string {
+  return path
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ':uuid')
+    .replace(/\/(dev-[a-z0-9-]+|\d{4,}|[0-9a-f]{16,})(?=\/|$)/gi, '/:id')
+}
+
+function makeTypedError(name: string, message: string): Error {
+  const err = new Error(message)
+  err.name = name
+  return err
+}
 
 export function isLocalhostBrowser(): boolean {
   if (typeof window === 'undefined') return true
@@ -148,6 +162,7 @@ export function installBrowserEnhancements(
         scope.setLevel('error')
         scope.setTag('monitor.type', 'white_screen')
         scope.setTag('route', route)
+        scope.setFingerprint?.(['white_screen', route])
         scope.setContext('white_screen', {
           route,
           href: window.location.href,
@@ -157,7 +172,7 @@ export function installBrowserEnhancements(
           textLen,
           readyState: document.readyState,
         })
-        client.captureMessage(`white_screen_detected: ${route}`, 'error')
+        client.captureException(makeTypedError('WhiteScreenDetected', route))
       })
     }, whiteScreenDelayMs)
   }
@@ -201,16 +216,18 @@ export function installBrowserEnhancements(
     durationMs: number,
     traceId?: string,
   ) => {
+    const groupPath = normalizePathForGrouping(path)
     if (status >= 500) {
       client.withScope((scope) => {
         scope.setLevel('error')
         scope.setTag('monitor.type', 'api_5xx')
         scope.setTag('http.method', method)
         scope.setTag('http.status_code', String(status))
-        scope.setTag('api.path', path)
+        scope.setTag('api.path', groupPath)
         if (traceId) scope.setTag('trace_id', traceId)
+        scope.setFingerprint?.(['api_5xx', method, groupPath, String(status)])
         scope.setContext('api_request', { method, url, path, status, durationMs, traceId })
-        client.captureMessage(`api_server_error: ${method} ${path} (${status})`, 'error')
+        client.captureException(makeTypedError('ApiServerError', `${method} ${groupPath} (${status})`))
       })
     } else if (durationMs >= slowThresholdMs && !streamingPattern.test(path)) {
       client.withScope((scope) => {
@@ -218,10 +235,11 @@ export function installBrowserEnhancements(
         scope.setTag('monitor.type', 'slow_request')
         scope.setTag('http.method', method)
         scope.setTag('http.status_code', String(status))
-        scope.setTag('api.path', path)
+        scope.setTag('api.path', groupPath)
         if (traceId) scope.setTag('trace_id', traceId)
+        scope.setFingerprint?.(['slow_request', method, groupPath])
         scope.setContext('slow_request', { method, url, path, status, durationMs, traceId })
-        client.captureMessage(`slow_api_request: ${method} ${path} (${durationMs}ms)`, 'warning')
+        client.captureException(makeTypedError('SlowApiRequest', `${method} ${groupPath} (>=${slowThresholdMs}ms)`))
       })
     }
   }
