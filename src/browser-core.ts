@@ -76,6 +76,7 @@ export const DEFAULT_IGNORE_ERRORS: Array<string | RegExp> = [
   'Non-Error promise rejection captured',
   'AbortError',
   'The user aborted a request',
+  'signal is aborted without reason',
   /Loading chunk \d+ failed/i,
   /chrome-extension:\/\//i,
   /moz-extension:\/\//i,
@@ -88,12 +89,17 @@ export const DEFAULT_DENY_URLS: RegExp[] = [
   /^moz-extension:\/\//i,
 ]
 
-const DEFAULT_STREAMING_PATTERN = /\/(chat|stream|sse|events|ws|realtime|upload|compose|new_api_model\/image|generate)(\/|$|\?)/i
+const DEFAULT_STREAMING_PATTERN =
+  /(\/(chat|stream|sse|events|ws|realtime|upload|compose|new_api_model\/image|generate)(\/|$|\?)|\/canvas-events(\/|$|\?)|^\/version\.json$|^\/cdn-cgi\/|^\/assets\/)/i
+const NOISE_SLOW_HOST_RE = /^https?:\/\/[^/]*(?:aliyuncs\.com|myqcloud\.com|qiniucdn\.com|amazonaws\.com|r2\.cloudflarestorage\.com|umami\.lluban\.cn)/i
 
-function normalizePathForGrouping(path: string): string {
+export function normalizePathForGrouping(path: string): string {
   return path
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ':uuid')
-    .replace(/\/(dev-[a-z0-9-]+|\d{4,}|[0-9a-f]{16,})(?=\/|$)/gi, '/:id')
+    .replace(
+      /\/(?:[a-z][a-z0-9_-]*-(?:(?=[a-f0-9]*\d)[0-9a-f]{12,}|[0-9a-f]{16,})[^/]*|\d{8}-[0-9a-f]{6,}[^/]*|dev-[^/]+|\d+|[0-9a-f]{16,})(?=\/|$)/gi,
+      '/:id',
+    )
 }
 
 function makeTypedError(name: string, message: string): Error {
@@ -196,14 +202,21 @@ export function shouldEnableBrowserMonitor(options: BrowserMonitorOptions): bool
   return true
 }
 
-function normalizeUrl(input: RequestInfo | URL): { url: string; path: string } {
+function normalizeUrl(input: RequestInfo | URL): { url: string; path: string; isHttp: boolean } {
   try {
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     const parsed = new URL(raw, window.location.origin)
-    return { url: parsed.origin + parsed.pathname, path: parsed.pathname }
+    const isHttp = parsed.protocol === 'http:' || parsed.protocol === 'https:'
+    return isHttp
+      ? { url: parsed.origin + parsed.pathname, path: parsed.pathname, isHttp }
+      : { url: parsed.href, path: parsed.href, isHttp }
   } catch {
     const fallback = typeof input === 'string' ? input : ''
-    return { url: fallback, path: fallback }
+    return {
+      url: fallback,
+      path: fallback,
+      isHttp: !/^(?:blob:|data:|file:|chrome-extension:|moz-extension:)/i.test(fallback),
+    }
   }
 }
 
@@ -326,7 +339,11 @@ export function installBrowserEnhancements(
         scope.setContext('api_request', { method, url, path, status, durationMs, traceId })
         client.captureException(makeTypedError('ApiServerError', `${method} ${groupPath} (${status})`))
       })
-    } else if (durationMs >= slowThresholdMs && !streamingPattern.test(path)) {
+    } else if (
+      durationMs >= slowThresholdMs &&
+      !streamingPattern.test(path) &&
+      !NOISE_SLOW_HOST_RE.test(url)
+    ) {
       client.withScope((scope) => {
         scope.setLevel('warning')
         scope.setTag('monitor.type', 'slow_request')
@@ -342,10 +359,39 @@ export function installBrowserEnhancements(
   }
 
   if (options.monitorFetch !== false && typeof window.fetch === 'function') {
+    let isPageUnloading = false
+    let unloadResetTimer: number | null = null
+    const markUnloading = (allowReset: boolean) => {
+      isPageUnloading = true
+      if (unloadResetTimer !== null) {
+        window.clearTimeout(unloadResetTimer)
+        unloadResetTimer = null
+      }
+      if (allowReset) {
+        unloadResetTimer = window.setTimeout(() => {
+          unloadResetTimer = null
+          isPageUnloading = false
+        }, 5000)
+      }
+    }
+    const clearUnloading = () => {
+      isPageUnloading = false
+      if (unloadResetTimer !== null) {
+        window.clearTimeout(unloadResetTimer)
+        unloadResetTimer = null
+      }
+    }
+    window.addEventListener('beforeunload', () => markUnloading(true), { capture: true })
+    window.addEventListener('pagehide', () => markUnloading(false), { capture: true })
+    window.addEventListener('pageshow', clearUnloading)
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') clearUnloading()
+    })
+
     const origFetch = window.fetch.bind(window)
     window.fetch = async function monitoredFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-      const { url, path } = normalizeUrl(input)
-      if (dsnHost && url.includes(dsnHost)) return origFetch(input, init)
+      const { url, path, isHttp } = normalizeUrl(input)
+      if (!isHttp || (dsnHost && url.includes(dsnHost))) return origFetch(input, init)
       const method = (init?.method || (input instanceof Request ? input.method : 'GET') || 'GET').toUpperCase()
       const startedAt = performance.now()
       try {
@@ -355,8 +401,14 @@ export function installBrowserEnhancements(
         reportHttpOutcome(method, url, path, response.status, durationMs, traceId)
         return response
       } catch (error) {
-        const isAbort = error instanceof DOMException && error.name === 'AbortError'
-        if (!isAbort) {
+        const isAbort =
+          (error instanceof DOMException && error.name === 'AbortError') ||
+          (error instanceof Error && error.name === 'AbortError')
+        const isNavCancel =
+          isPageUnloading &&
+          error instanceof TypeError &&
+          /failed to fetch|load failed|networkerror/i.test(error.message || '')
+        if (!isAbort && !isNavCancel) {
           client.addBreadcrumb({
             category: 'http.error',
             level: 'error',
@@ -394,7 +446,8 @@ export function installBrowserEnhancements(
         const startedAt = performance.now()
         this.addEventListener('loadend', () => {
           const durationMs = Math.round(performance.now() - startedAt)
-          const { url, path } = normalizeUrl(urlStr)
+          const { url, path, isHttp } = normalizeUrl(urlStr)
+          if (!isHttp) return
           const traceId = this.getResponseHeader?.('x-trace-id') || this.getResponseHeader?.('x-request-id') || undefined
           reportHttpOutcome(method, url, path, this.status, durationMs, traceId)
         })
